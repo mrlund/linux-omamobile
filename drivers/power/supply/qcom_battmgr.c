@@ -5,13 +5,16 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #include <linux/auxiliary_bus.h>
+#include <linux/debugfs.h>
 #include <linux/devm-helpers.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
+#include <linux/seq_file.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/math.h>
@@ -105,6 +108,57 @@ enum qcom_battmgr_variant {
 #define CHARGE_CTRL_END_THR_MAX		100
 #define CHARGE_CTRL_DELTA_SOC		5
 
+/*
+ * OnePlus 13 (dodge, SM8750) runs the Oplus ADSP charger firmware. It speaks
+ * the SM8550 battmgr protocol with Oplus extensions. Values below are taken
+ * from OnePlusOSS android_kernel_modules_and_devicetree_oneplus_sm8750,
+ * branch oneplus/sm8750_b_16.0.0_oneplus_13,
+ * vendor/oplus/kernel/charger/v2/charger_ic/oplus_hal_adsp.{c,h}, non-SoCCP
+ * path (the stock device tree has no oplus,soccp_support).
+ *
+ * Note that battery property IDs 24..26 mean CHG_EN/SET_PDO/SET_QC on this
+ * firmware, not the CHG_CTRL_* thresholds used by the SM8550 variant.
+ */
+#define OPLUS_OPCODE_OEM_READ_BUFFER	0x10000
+#define OPLUS_OPCODE_PPS_READ_BUFFER	0x10004
+#define OPLUS_OPCODE_PD_INFO_BUFFER	0x1000a
+#define OPLUS_OEM_BUF_WORDS		128
+
+#define OPLUS_USB_TEMP			10
+#define OPLUS_USB_REAL_TYPE		11
+#define OPLUS_USB_ADAP_SUBTYPE		13
+#define OPLUS_USB_VOOCPHY_STATUS	15
+#define OPLUS_USB_VOOCPHY_ENABLE	16
+#define OPLUS_USB_CID_STATUS		21
+#define OPLUS_USB_VOOC_FAST_CHG_TYPE	26
+#define OPLUS_USB_GET_PPS_TYPE		32
+#define OPLUS_USB_IN_STATUS		50
+#define OPLUS_USB_ADAPTER_SVID		76
+
+/* OEM read buffer words (oplus_hal_adsp.c, oplus_adsp_gauge) */
+#define OPLUS_OEM_TBAT			0	/* 0.1 degC */
+#define OPLUS_OEM_IBAT			1	/* uA, signed */
+#define OPLUS_OEM_VBAT			2	/* uV */
+#define OPLUS_OEM_SOC			3	/* percent * 100 */
+#define OPLUS_OEM_VALID			14	/* 0: gauge data not ready */
+#define OPLUS_OEM_DUMP_WORDS		15
+
+/* BC_NOTIFY_IND payloads used by the Oplus firmware */
+#define OPLUS_NOTIF_VOOC_STATUS		0x48
+#define OPLUS_NOTIF_FIRST		0x48
+#define OPLUS_NOTIF_LAST		0x90
+
+/* PD source capability decoding (USB PD 3.x) */
+#define PD_PDO_TYPE(pdo)		(((pdo) >> 30) & 0x3)
+#define PD_PDO_TYPE_FIXED		0
+#define PD_PDO_TYPE_AUGMENTED		3
+#define PD_PDO_FIXED_MV(pdo)		((((pdo) >> 10) & 0x3ff) * 50)
+#define PD_PDO_FIXED_MA(pdo)		(((pdo) & 0x3ff) * 10)
+#define PD_PDO_PPS_MAX_MV(pdo)		((((pdo) >> 17) & 0xff) * 100)
+#define PD_PDO_PPS_MIN_MV(pdo)		((((pdo) >> 8) & 0xff) * 100)
+#define PD_PDO_PPS_MA(pdo)		(((pdo) & 0x7f) * 50)
+#define OPLUS_PPS_PDO_MAX		7
+
 struct qcom_battmgr_enable_request {
 	struct pmic_glink_hdr hdr;
 	__le32 battery_id;
@@ -144,6 +198,17 @@ struct qcom_battmgr_charge_ctrl_request {
 	__le32 enable;
 	__le32 target_soc;
 	__le32 delta_soc;
+};
+
+struct qcom_battmgr_oplus_buf_request {
+	struct pmic_glink_hdr hdr;
+	__le32 data_size;
+};
+
+struct qcom_battmgr_oplus_buf_resp {
+	struct pmic_glink_hdr hdr;
+	__le32 data_buffer[OPLUS_OEM_BUF_WORDS];
+	__le32 data_size;
 };
 
 struct qcom_battmgr_message {
@@ -339,6 +404,18 @@ struct qcom_battmgr {
 	 * firmware, as it then stops responding.
 	 */
 	struct mutex lock;
+
+	/* OnePlus 13 Oplus firmware extensions */
+	bool oplus;
+	u32 oplus_val;
+	u32 oplus_buf[OPLUS_OEM_BUF_WORDS];
+	u32 oplus_buf_len;
+	u32 oplus_last_notif;
+	u32 oplus_notif_count;
+	u32 oplus_vooc_status;
+	u32 oplus_vooc_notif_count;
+	struct work_struct oplus_vooc_work;
+	struct dentry *oplus_debugfs;
 };
 
 static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
@@ -931,6 +1008,19 @@ static const struct power_supply_desc sm8550_bat_psy_desc = {
 	.property_is_writeable = qcom_battmgr_bat_is_writeable,
 };
 
+/*
+ * The Oplus firmware uses battery property IDs 25/26 for SET_PDO/SET_QC, so
+ * the SM8550 charge control thresholds (the last two entries above) are not
+ * exposed on it.
+ */
+static const struct power_supply_desc sm8550_oplus_bat_psy_desc = {
+	.name = "qcom-battmgr-bat",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = sm8550_bat_props,
+	.num_properties = ARRAY_SIZE(sm8550_bat_props) - 2,
+	.get_property = qcom_battmgr_bat_get_property,
+};
+
 static int qcom_battmgr_ac_get_property(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -1188,6 +1278,255 @@ static const struct power_supply_desc sm8350_wls_psy_desc = {
 	.get_property = qcom_battmgr_wls_get_property,
 };
 
+/*
+ * Oplus (OnePlus 13) read-only extensions: decode the extra notifications,
+ * answer the OEM/PPS read-buffer messages and expose the charger, PD and
+ * VOOC state in debugfs. Nothing here writes to the firmware.
+ */
+static int qcom_battmgr_oplus_get(struct qcom_battmgr *battmgr, int opcode,
+				  int property, u32 *val)
+{
+	int ret;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, opcode, property, 0);
+	if (!ret)
+		*val = battmgr->oplus_val;
+	mutex_unlock(&battmgr->lock);
+
+	return ret;
+}
+
+static int qcom_battmgr_oplus_read_buf(struct qcom_battmgr *battmgr, u32 opcode,
+				       u32 *out, unsigned int words)
+{
+	struct qcom_battmgr_oplus_buf_request req = {
+		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+		.hdr.opcode = cpu_to_le32(opcode),
+		.data_size = cpu_to_le32(sizeof(battmgr->oplus_buf)),
+	};
+	unsigned int n;
+	int ret;
+
+	mutex_lock(&battmgr->lock);
+	battmgr->oplus_buf_len = 0;
+	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+	if (!ret && !battmgr->oplus_buf_len)
+		ret = -ENODATA;
+	if (!ret) {
+		n = min_t(unsigned int, words, battmgr->oplus_buf_len / sizeof(u32));
+		memcpy(out, battmgr->oplus_buf, n * sizeof(u32));
+		memset(out + n, 0, (words - n) * sizeof(u32));
+	}
+	mutex_unlock(&battmgr->lock);
+
+	return ret;
+}
+
+static void qcom_battmgr_oplus_callback(struct qcom_battmgr *battmgr,
+					const void *data, size_t len)
+{
+	const struct qcom_battmgr_oplus_buf_resp *resp = data;
+	unsigned int opcode = le32_to_cpu(resp->hdr.opcode);
+	u32 size;
+	int i;
+
+	switch (opcode) {
+	case OPLUS_OPCODE_OEM_READ_BUFFER:
+	case OPLUS_OPCODE_PPS_READ_BUFFER:
+		if (len != sizeof(*resp)) {
+			dev_warn(battmgr->dev, "invalid length %zu for %#x\n", len, opcode);
+			battmgr->error = -ENODATA;
+			complete(&battmgr->ack);
+			return;
+		}
+		size = le32_to_cpu(resp->data_size);
+		if (!size || size > sizeof(battmgr->oplus_buf)) {
+			dev_warn(battmgr->dev, "invalid buffer size %u for %#x\n", size, opcode);
+			battmgr->error = -ENODATA;
+			complete(&battmgr->ack);
+			return;
+		}
+		for (i = 0; i < OPLUS_OEM_BUF_WORDS; i++)
+			battmgr->oplus_buf[i] = le32_to_cpu(resp->data_buffer[i]);
+		battmgr->oplus_buf_len = size;
+		battmgr->error = 0;
+		complete(&battmgr->ack);
+		break;
+	case OPLUS_OPCODE_PD_INFO_BUFFER:
+		/* Unsolicited PD information from the firmware */
+		dev_dbg(battmgr->dev, "oplus: PD info buffer (%zu bytes)\n", len);
+		break;
+	default:
+		dev_dbg(battmgr->dev, "oplus: unhandled message %#x (%zu bytes)\n",
+			opcode, len);
+		break;
+	}
+}
+
+static void qcom_battmgr_oplus_vooc_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr,
+						    oplus_vooc_work);
+	u32 status;
+	int ret;
+
+	if (!battmgr->service_up)
+		return;
+
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_USB_PROPERTY_GET,
+				     OPLUS_USB_VOOCPHY_STATUS, &status);
+	if (ret) {
+		dev_warn_ratelimited(battmgr->dev, "oplus: voocphy status read failed: %d\n", ret);
+		return;
+	}
+
+	WRITE_ONCE(battmgr->oplus_vooc_status, status);
+	dev_info_ratelimited(battmgr->dev, "oplus: voocphy status %#x (event %u, adapter %#x)\n",
+			     status, status & 0xff, (status >> 8) & 0x7f);
+}
+
+static void qcom_battmgr_oplus_notification(struct qcom_battmgr *battmgr,
+					    unsigned int notification)
+{
+	WRITE_ONCE(battmgr->oplus_last_notif, notification);
+	battmgr->oplus_notif_count++;
+
+	dev_dbg(battmgr->dev, "oplus: notification %#x\n", notification);
+
+	if (notification == OPLUS_NOTIF_VOOC_STATUS) {
+		battmgr->oplus_vooc_notif_count++;
+		schedule_work(&battmgr->oplus_vooc_work);
+	}
+
+	power_supply_changed(battmgr->usb_psy);
+}
+
+static void qcom_battmgr_oplus_show_prop(struct seq_file *s, struct qcom_battmgr *battmgr,
+					 int opcode, int property, const char *name)
+{
+	u32 val;
+	int ret;
+
+	ret = qcom_battmgr_oplus_get(battmgr, opcode, property, &val);
+	if (ret)
+		seq_printf(s, "%-22s error %d\n", name, ret);
+	else
+		seq_printf(s, "%-22s %u (%#x)\n", name, val, val);
+}
+
+static int qcom_battmgr_oplus_state_show(struct seq_file *s, void *unused)
+{
+	struct qcom_battmgr *battmgr = s->private;
+	u32 buf[OPLUS_OEM_BUF_WORDS];
+	int i, ret;
+
+	if (!battmgr->service_up) {
+		seq_puts(s, "service down\n");
+		return 0;
+	}
+
+#define USBP(p, n) qcom_battmgr_oplus_show_prop(s, battmgr, BATTMGR_USB_PROPERTY_GET, p, n)
+#define BATP(p, n) qcom_battmgr_oplus_show_prop(s, battmgr, BATTMGR_BAT_PROPERTY_GET, p, n)
+	USBP(USB_ONLINE, "usb_online");
+	USBP(USB_VOLT_NOW, "usb_volt_now_uv");
+	USBP(USB_CURR_NOW, "usb_curr_now_ua");
+	USBP(USB_INPUT_CURR_LIMIT, "usb_icl_ua");
+	USBP(USB_TYPE, "usb_type");
+	USBP(USB_ADAP_TYPE, "usb_adap_type");
+	USBP(OPLUS_USB_REAL_TYPE, "usb_real_type");
+	USBP(OPLUS_USB_ADAP_SUBTYPE, "usb_adap_subtype");
+	USBP(OPLUS_USB_IN_STATUS, "usb_in_status");
+	USBP(OPLUS_USB_CID_STATUS, "usb_cid_status");
+	USBP(OPLUS_USB_TEMP, "usb_temp");
+	USBP(OPLUS_USB_ADAPTER_SVID, "usb_adapter_svid");
+	USBP(OPLUS_USB_GET_PPS_TYPE, "usb_pps_type");
+	USBP(OPLUS_USB_VOOCPHY_STATUS, "voocphy_status");
+	USBP(OPLUS_USB_VOOCPHY_ENABLE, "voocphy_enable");
+	USBP(OPLUS_USB_VOOC_FAST_CHG_TYPE, "vooc_fast_chg_type");
+	BATP(BATT_CAPACITY, "bat_capacity");
+	BATP(BATT_VOLT_NOW, "bat_volt_now");
+	BATP(BATT_CURR_NOW, "bat_curr_now");
+	BATP(BATT_TEMP, "bat_temp_raw");
+	BATP(BATT_CHG_CTRL_LIM, "bat_fcc_ua");
+#undef USBP
+#undef BATP
+
+	ret = qcom_battmgr_oplus_read_buf(battmgr, OPLUS_OPCODE_OEM_READ_BUFFER,
+					  buf, OPLUS_OEM_BUF_WORDS);
+	if (ret) {
+		seq_printf(s, "oem_buffer             error %d\n", ret);
+	} else {
+		seq_printf(s, "oem_tbat_dc            %d\n", (s32)buf[OPLUS_OEM_TBAT]);
+		seq_printf(s, "oem_ibat_ua            %d\n", (s32)buf[OPLUS_OEM_IBAT]);
+		seq_printf(s, "oem_vbat_uv            %u\n", buf[OPLUS_OEM_VBAT]);
+		seq_printf(s, "oem_soc_x100           %u\n", buf[OPLUS_OEM_SOC]);
+		seq_printf(s, "oem_valid              %u\n", buf[OPLUS_OEM_VALID]);
+		seq_puts(s, "oem_words             ");
+		for (i = 0; i < OPLUS_OEM_DUMP_WORDS; i++)
+			seq_printf(s, " %d", (s32)buf[i]);
+		seq_putc(s, '\n');
+	}
+
+	ret = qcom_battmgr_oplus_read_buf(battmgr, OPLUS_OPCODE_PPS_READ_BUFFER,
+					  buf, OPLUS_OEM_BUF_WORDS);
+	if (ret) {
+		seq_printf(s, "pps_buffer             error %d\n", ret);
+	} else {
+		seq_printf(s, "pps_imax               %u\n", buf[0]);
+		seq_printf(s, "pps_vmax               %u\n", buf[1]);
+		for (i = 0; i < OPLUS_PPS_PDO_MAX; i++) {
+			u32 pdo = buf[i + 2];
+
+			if (!pdo)
+				continue;
+			if (PD_PDO_TYPE(pdo) == PD_PDO_TYPE_FIXED)
+				seq_printf(s, "pdo%d                   %#010x fixed %u mV %u mA\n",
+					   i, pdo, PD_PDO_FIXED_MV(pdo), PD_PDO_FIXED_MA(pdo));
+			else if (PD_PDO_TYPE(pdo) == PD_PDO_TYPE_AUGMENTED)
+				seq_printf(s, "pdo%d                   %#010x pps %u-%u mV %u mA\n",
+					   i, pdo, PD_PDO_PPS_MIN_MV(pdo),
+					   PD_PDO_PPS_MAX_MV(pdo), PD_PDO_PPS_MA(pdo));
+			else
+				seq_printf(s, "pdo%d                   %#010x type %u\n",
+					   i, pdo, PD_PDO_TYPE(pdo));
+		}
+	}
+
+	seq_printf(s, "notif_last             %#x\n", READ_ONCE(battmgr->oplus_last_notif));
+	seq_printf(s, "notif_count            %u\n", READ_ONCE(battmgr->oplus_notif_count));
+	seq_printf(s, "vooc_notif_count       %u\n", READ_ONCE(battmgr->oplus_vooc_notif_count));
+	seq_printf(s, "vooc_status_last       %#x\n", READ_ONCE(battmgr->oplus_vooc_status));
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(qcom_battmgr_oplus_state);
+
+static void qcom_battmgr_oplus_debugfs_remove(void *data)
+{
+	struct qcom_battmgr *battmgr = data;
+
+	debugfs_remove_recursive(battmgr->oplus_debugfs);
+}
+
+static int qcom_battmgr_oplus_init(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	ret = devm_work_autocancel(battmgr->dev, &battmgr->oplus_vooc_work,
+				   qcom_battmgr_oplus_vooc_worker);
+	if (ret)
+		return ret;
+
+	battmgr->oplus_debugfs = debugfs_create_dir("qcom_battmgr_oplus", NULL);
+	debugfs_create_file("state", 0400, battmgr->oplus_debugfs, battmgr,
+			    &qcom_battmgr_oplus_state_fops);
+
+	return devm_add_action_or_reset(battmgr->dev, qcom_battmgr_oplus_debugfs_remove,
+					battmgr);
+}
+
 static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 				      const struct qcom_battmgr_message *msg,
 				      int len)
@@ -1218,6 +1557,11 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		power_supply_changed(battmgr->wls_psy);
 		break;
 	default:
+		if (battmgr->oplus && notification >= OPLUS_NOTIF_FIRST &&
+		    notification <= OPLUS_NOTIF_LAST) {
+			qcom_battmgr_oplus_notification(battmgr, notification);
+			break;
+		}
 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
 		break;
 	}
@@ -1402,6 +1746,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->error = le32_to_cpu(resp->intval.result);
 			if (battmgr->error)
 				goto out_complete;
+			battmgr->oplus_val = le32_to_cpu(resp->intval.value);
 		}
 
 		switch (property) {
@@ -1476,7 +1821,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->info.charge_ctrl_end = le32_to_cpu(resp->intval.value);
 			break;
 		default:
-			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+			if (!battmgr->oplus)
+				dev_warn(battmgr->dev, "unknown property %#x\n", property);
 			break;
 		}
 		break;
@@ -1493,6 +1839,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		battmgr->error = le32_to_cpu(resp->intval.result);
 		if (battmgr->error)
 			goto out_complete;
+		battmgr->oplus_val = le32_to_cpu(resp->intval.value);
 
 		switch (property) {
 		case USB_ONLINE:
@@ -1517,7 +1864,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
 			break;
 		default:
-			dev_warn(battmgr->dev, "unknown property %#x\n", property);
+			if (!battmgr->oplus)
+				dev_warn(battmgr->dev, "unknown property %#x\n", property);
 			break;
 		}
 		break;
@@ -1577,6 +1925,8 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 
 	if (opcode == BATTMGR_NOTIFICATION)
 		qcom_battmgr_notification(battmgr, data, len);
+	else if (battmgr->oplus && opcode >= OPLUS_OPCODE_OEM_READ_BUFFER)
+		qcom_battmgr_oplus_callback(battmgr, data, len);
 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
 		 battmgr->variant == QCOM_BATTMGR_X1E80100)
 		qcom_battmgr_sc8280xp_callback(battmgr, data, len);
@@ -1658,6 +2008,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	else
 		battmgr->variant = QCOM_BATTMGR_SM8350;
 
+	if (battmgr->variant == QCOM_BATTMGR_SM8550 &&
+	    of_machine_is_compatible("oneplus,dodge")) {
+		battmgr->oplus = true;
+		dev_info(dev, "using Oplus ADSP charger extensions\n");
+	}
+
 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
 	if (ret < 0)
 		return dev_err_probe(dev, ret,
@@ -1690,7 +2046,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	} else {
-		if (battmgr->variant == QCOM_BATTMGR_SM8550)
+		if (battmgr->oplus)
+			psy_desc = &sm8550_oplus_bat_psy_desc;
+		else if (battmgr->variant == QCOM_BATTMGR_SM8550)
 			psy_desc = &sm8550_bat_psy_desc;
 		else
 			psy_desc = &sm8350_bat_psy_desc;
@@ -1715,6 +2073,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 				   qcom_battmgr_enable_worker);
 	if (ret)
 		return ret;
+
+	if (battmgr->oplus) {
+		ret = qcom_battmgr_oplus_init(battmgr);
+		if (ret)
+			return ret;
+	}
 
 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						       qcom_battmgr_callback,
