@@ -6,6 +6,7 @@
  */
 #include <linux/auxiliary_bus.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -123,6 +124,8 @@ enum qcom_battmgr_variant {
 #define OPLUS_OPCODE_PPS_READ_BUFFER	0x10004
 #define OPLUS_OPCODE_PD_INFO_BUFFER	0x1000a
 #define OPLUS_OEM_BUF_WORDS		128
+
+#define OPLUS_BATT_SET_PDO		25
 
 #define OPLUS_USB_TEMP			10
 #define OPLUS_USB_REAL_TYPE		11
@@ -416,6 +419,22 @@ struct qcom_battmgr {
 	u32 oplus_vooc_notif_count;
 	struct work_struct oplus_vooc_work;
 	struct dentry *oplus_debugfs;
+
+	/* Optional writes (module parameters, default off) */
+	struct delayed_work oplus_ctl_work;
+	/* serialises the optional-write state below and the worker */
+	struct mutex oplus_ctl_lock;
+	int oplus_gen;
+	bool oplus_fault;
+	bool oplus_saved_valid;
+	u32 oplus_saved_icl;
+	u32 oplus_saved_fcc;
+	bool oplus_pd9v_on;
+	bool oplus_pd9v_unsupported;
+	unsigned int oplus_pd_icl_ma;
+	unsigned int oplus_pd_fcc_ma;
+	unsigned int oplus_pd_low_vbus;
+	unsigned int oplus_pd_over_ibus;
 };
 
 static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
@@ -1365,6 +1384,476 @@ static void qcom_battmgr_oplus_callback(struct qcom_battmgr *battmgr,
 	}
 }
 
+/*
+ * Optional Oplus writes. Everything below is inert unless a module parameter
+ * enables it at runtime; each enable step is re-checked every few seconds and
+ * any read/write error, out-of-range measurement or unplug undoes the
+ * request. After an error the writes stay off until a parameter is written
+ * again.
+ *
+ * Limits follow the stock OnePlus 13 wired charging spec
+ * (oplus-chg-23821.dtsi, oplus,wired): pd-iclmax-ma = 2000, the PD fcc tables
+ * per batt-them-thr region, fcc-gear-thr-mv = 4180,
+ * vbatt_pdqc_to_9v_thr = 5000 / to_5v_thr = 5100. The 9 V window is limited
+ * to the stock 12.0..45.0 degC regions; stock allows 9 V in every region
+ * with lower currents.
+ */
+static bool oplus_pd9v;
+static atomic_t oplus_param_gen = ATOMIC_INIT(0);
+static DEFINE_MUTEX(oplus_global_lock);
+static struct qcom_battmgr *oplus_global;
+
+static int oplus_param_set(const char *val, const struct kernel_param *kp)
+{
+	int ret;
+
+	ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+
+	atomic_inc(&oplus_param_gen);
+	mutex_lock(&oplus_global_lock);
+	if (oplus_global)
+		mod_delayed_work(system_wq, &oplus_global->oplus_ctl_work, 0);
+	mutex_unlock(&oplus_global_lock);
+
+	return 0;
+}
+
+static const struct kernel_param_ops oplus_param_ops = {
+	.set = oplus_param_set,
+	.get = param_get_bool,
+};
+
+module_param_cb(oplus_pd9v, &oplus_param_ops, &oplus_pd9v, 0644);
+MODULE_PARM_DESC(oplus_pd9v, "OnePlus 13: request a 9 V fixed PDO from USB PD chargers (default off)");
+
+/* oplus_spec,batt-them-thr, 0.1 degC; regions 0..8 */
+static const int oplus_batt_temp_thr[] = { -100, 0, 50, 120, 160, 350, 450, 530 };
+/* oplus_spec,fccmax-ma-lv / -hv, OPLUS_WIRED_CHG_MODE_PD row */
+static const u16 oplus_pd_fcc_lv_ma[] = { 0, 732, 1220, 1951, 2200, 2200, 2200, 1491, 0 };
+static const u16 oplus_pd_fcc_hv_ma[] = { 0, 244, 488, 1220, 1220, 2200, 2200, 1491, 0 };
+#define OPLUS_FCC_GEAR_THR_MV		4180
+#define OPLUS_PD_ICLMAX_MA		2000
+#define OPLUS_PD_VBATT_TO_9V_MV		5000
+#define OPLUS_PD_VBATT_TO_5V_MV		5100
+#define OPLUS_PD9V_ENTER_TMIN		120
+#define OPLUS_PD9V_ENTER_TMAX		440
+#define OPLUS_PD9V_EXIT_TMIN		100
+#define OPLUS_PD9V_EXIT_TMAX		450
+#define OPLUS_PD9V_VBUS_OK_MV		8000
+#define OPLUS_PD9V_VBUS_COLLAPSE_MV	7600
+#define OPLUS_PD9V_VBUS_MAX_MV		10000
+#define OPLUS_PD_ICL_START_MA		500
+#define OPLUS_PD_ICL_STEP_MA		500
+#define OPLUS_CTL_PERIOD		(5 * HZ)
+
+struct qcom_battmgr_oplus_sample {
+	bool online;
+	u32 adap_type;
+	int vbus_mv;
+	int ibus_ma;
+	int tbat_dc;
+	int vbat_mv;
+	int ibat_ma;
+	int soc;
+};
+
+static int qcom_battmgr_oplus_set(struct qcom_battmgr *battmgr, int opcode,
+				  int property, u32 val)
+{
+	int ret;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, opcode, property, val);
+	mutex_unlock(&battmgr->lock);
+	if (ret)
+		dev_err(battmgr->dev, "oplus: set %#x/%d = %u failed: %d\n",
+			opcode, property, val, ret);
+
+	return ret;
+}
+
+static int qcom_battmgr_oplus_sample(struct qcom_battmgr *battmgr,
+				     struct qcom_battmgr_oplus_sample *s)
+{
+	u32 buf[OPLUS_OEM_DUMP_WORDS];
+	u32 val;
+	int temp;
+	int ret;
+
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ONLINE, &val);
+	if (ret)
+		return ret;
+	s->online = !!val;
+	if (!s->online)
+		return 0;
+
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ADAP_TYPE,
+				     &s->adap_type);
+	if (ret)
+		return ret;
+
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_USB_PROPERTY_GET, USB_VOLT_NOW, &val);
+	if (ret)
+		return ret;
+	s->vbus_mv = val / 1000;
+
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_USB_PROPERTY_GET, USB_CURR_NOW, &val);
+	if (ret)
+		return ret;
+	s->ibus_ma = (s32)val / 1000;
+
+	ret = qcom_battmgr_oplus_read_buf(battmgr, OPLUS_OPCODE_OEM_READ_BUFFER,
+					  buf, ARRAY_SIZE(buf));
+	if (ret)
+		return ret;
+	if (!buf[OPLUS_OEM_VALID])
+		return -ENODATA;
+
+	s->tbat_dc = (s32)buf[OPLUS_OEM_TBAT];
+	s->ibat_ma = (s32)buf[OPLUS_OEM_IBAT] / 1000;
+	s->vbat_mv = buf[OPLUS_OEM_VBAT] / 1000;
+	s->soc = buf[OPLUS_OEM_SOC] / 100;
+	if (s->tbat_dc < -400 || s->tbat_dc > 1000 ||
+	    s->vbat_mv < 2500 || s->vbat_mv > 5000 || s->soc > 100)
+		return -ERANGE;
+
+	/* Cross-check with the battery temperature property, use the hotter one */
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_TEMP, &val);
+	if (ret)
+		return ret;
+	temp = DIV_ROUND_CLOSEST((s32)val, 10);
+	if (temp >= -400 && temp <= 1000)
+		s->tbat_dc = max(s->tbat_dc, temp);
+
+	return 0;
+}
+
+static int qcom_battmgr_oplus_temp_region(int tbat_dc)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(oplus_batt_temp_thr); i++)
+		if (tbat_dc < oplus_batt_temp_thr[i])
+			return i;
+
+	return ARRAY_SIZE(oplus_batt_temp_thr);
+}
+
+static unsigned int qcom_battmgr_oplus_pd_fcc_ma(struct qcom_battmgr *battmgr,
+						 const struct qcom_battmgr_oplus_sample *s)
+{
+	int region = qcom_battmgr_oplus_temp_region(s->tbat_dc);
+	unsigned int fcc;
+
+	if (s->vbat_mv < OPLUS_FCC_GEAR_THR_MV)
+		fcc = oplus_pd_fcc_lv_ma[region];
+	else
+		fcc = oplus_pd_fcc_hv_ma[region];
+
+	/* Never raise the limit the firmware had before (0: not reported) */
+	if (battmgr->oplus_saved_fcc)
+		fcc = min_t(unsigned int, fcc, battmgr->oplus_saved_fcc / 1000);
+
+	return fcc;
+}
+
+static bool qcom_battmgr_oplus_pd9v_window(const struct qcom_battmgr_oplus_sample *s,
+					   bool active)
+{
+	if (active)
+		return s->tbat_dc >= OPLUS_PD9V_EXIT_TMIN &&
+		       s->tbat_dc <= OPLUS_PD9V_EXIT_TMAX &&
+		       s->vbat_mv < OPLUS_PD_VBATT_TO_5V_MV;
+
+	return s->tbat_dc >= OPLUS_PD9V_ENTER_TMIN &&
+	       s->tbat_dc <= OPLUS_PD9V_ENTER_TMAX &&
+	       s->vbat_mv < OPLUS_PD_VBATT_TO_9V_MV;
+}
+
+static void qcom_battmgr_oplus_pd_exit(struct qcom_battmgr *battmgr, const char *reason)
+{
+	int ret;
+
+	if (battmgr->oplus_pd9v_on) {
+		ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					     OPLUS_BATT_SET_PDO, 5000);
+		if (ret)
+			battmgr->oplus_fault = true;
+		dev_info(battmgr->dev, "oplus: back to 5 V (%s)\n", reason);
+	}
+
+	if (battmgr->oplus_saved_valid) {
+		qcom_battmgr_oplus_set(battmgr, BATTMGR_USB_PROPERTY_SET,
+				       USB_INPUT_CURR_LIMIT, battmgr->oplus_saved_icl);
+		qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+				       BATT_CHG_CTRL_LIM, battmgr->oplus_saved_fcc);
+	}
+
+	battmgr->oplus_pd9v_on = false;
+	battmgr->oplus_saved_valid = false;
+	battmgr->oplus_pd_low_vbus = 0;
+	battmgr->oplus_pd_over_ibus = 0;
+}
+
+static void qcom_battmgr_oplus_abort(struct qcom_battmgr *battmgr, const char *reason)
+{
+	dev_err(battmgr->dev, "oplus: %s, undoing; writes stay off until a parameter is set again\n",
+		reason);
+	qcom_battmgr_oplus_pd_exit(battmgr, reason);
+	battmgr->oplus_fault = true;
+}
+
+static int qcom_battmgr_oplus_read_vbus(struct qcom_battmgr *battmgr, int *vbus_mv)
+{
+	u32 val;
+	int ret;
+
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_USB_PROPERTY_GET, USB_VOLT_NOW, &val);
+	if (!ret)
+		*vbus_mv = val / 1000;
+
+	return ret;
+}
+
+static int qcom_battmgr_oplus_pd_enter(struct qcom_battmgr *battmgr,
+				       const struct qcom_battmgr_oplus_sample *s)
+{
+	u32 buf[OPLUS_PPS_PDO_MAX + 2];
+	unsigned int pdo_ma = 0, icl_ma, cur_ma, tgt_ma;
+	int vbus_mv = 0;
+	int i, ret;
+
+	ret = qcom_battmgr_oplus_read_buf(battmgr, OPLUS_OPCODE_PPS_READ_BUFFER,
+					  buf, ARRAY_SIZE(buf));
+	if (ret)
+		return ret;
+
+	for (i = 0; i < OPLUS_PPS_PDO_MAX; i++) {
+		u32 pdo = buf[i + 2];
+
+		if (pdo && PD_PDO_TYPE(pdo) == PD_PDO_TYPE_FIXED &&
+		    PD_PDO_FIXED_MV(pdo) == 9000)
+			pdo_ma = PD_PDO_FIXED_MA(pdo);
+	}
+
+	icl_ma = min_t(unsigned int, pdo_ma, OPLUS_PD_ICLMAX_MA);
+	if (icl_ma < OPLUS_PD_ICL_START_MA) {
+		dev_info(battmgr->dev, "oplus: charger has no usable 9 V fixed PDO (%u mA)\n",
+			 pdo_ma);
+		battmgr->oplus_pd9v_unsupported = true;
+		return 0;
+	}
+
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_USB_PROPERTY_GET,
+				     USB_INPUT_CURR_LIMIT, &battmgr->oplus_saved_icl);
+	if (ret)
+		return ret;
+	ret = qcom_battmgr_oplus_get(battmgr, BATTMGR_BAT_PROPERTY_GET,
+				     BATT_CHG_CTRL_LIM, &battmgr->oplus_saved_fcc);
+	if (ret)
+		return ret;
+	battmgr->oplus_saved_valid = true;
+
+	battmgr->oplus_pd_fcc_ma = qcom_battmgr_oplus_pd_fcc_ma(battmgr, s);
+	ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET, BATT_CHG_CTRL_LIM,
+				     battmgr->oplus_pd_fcc_ma * 1000);
+	if (ret)
+		return ret;
+
+	cur_ma = OPLUS_PD_ICL_START_MA;
+	ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_USB_PROPERTY_SET, USB_INPUT_CURR_LIMIT,
+				     cur_ma * 1000);
+	if (ret)
+		return ret;
+
+	dev_info(battmgr->dev, "oplus: requesting 9 V (PDO %u mA, ICL cap %u mA, FCC %u mA, %d.%d degC)\n",
+		 pdo_ma, icl_ma, battmgr->oplus_pd_fcc_ma, s->tbat_dc / 10, abs(s->tbat_dc % 10));
+	battmgr->oplus_pd9v_on = true;
+	ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET, OPLUS_BATT_SET_PDO, 9000);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < 30; i++) {
+		msleep(100);
+		ret = qcom_battmgr_oplus_read_vbus(battmgr, &vbus_mv);
+		if (ret)
+			return ret;
+		if (vbus_mv >= OPLUS_PD9V_VBUS_OK_MV)
+			break;
+	}
+	if (vbus_mv > OPLUS_PD9V_VBUS_MAX_MV)
+		return -ERANGE;
+	if (vbus_mv < OPLUS_PD9V_VBUS_OK_MV) {
+		qcom_battmgr_oplus_pd_exit(battmgr, "source stayed at 5 V");
+		battmgr->oplus_pd9v_unsupported = true;
+		return 0;
+	}
+
+	/* Ramp the input current like the stock AICL, backing off on collapse */
+	for (tgt_ma = cur_ma + OPLUS_PD_ICL_STEP_MA; cur_ma < icl_ma;
+	     tgt_ma += OPLUS_PD_ICL_STEP_MA) {
+		tgt_ma = min(tgt_ma, icl_ma);
+		ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_USB_PROPERTY_SET,
+					     USB_INPUT_CURR_LIMIT, tgt_ma * 1000);
+		if (ret)
+			return ret;
+		msleep(100);
+		ret = qcom_battmgr_oplus_read_vbus(battmgr, &vbus_mv);
+		if (ret)
+			return ret;
+		if (vbus_mv < OPLUS_PD9V_VBUS_COLLAPSE_MV) {
+			dev_warn(battmgr->dev, "oplus: VBUS %d mV at %u mA, holding %u mA\n",
+				 vbus_mv, tgt_ma, cur_ma);
+			ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_USB_PROPERTY_SET,
+						     USB_INPUT_CURR_LIMIT, cur_ma * 1000);
+			if (ret)
+				return ret;
+			break;
+		}
+		cur_ma = tgt_ma;
+	}
+
+	battmgr->oplus_pd_icl_ma = cur_ma;
+	dev_info(battmgr->dev, "oplus: 9 V active, VBUS %d mV, ICL %u mA\n", vbus_mv, cur_ma);
+
+	return 0;
+}
+
+static void qcom_battmgr_oplus_pd_monitor(struct qcom_battmgr *battmgr,
+					  const struct qcom_battmgr_oplus_sample *s)
+{
+	unsigned int fcc;
+
+	if (s->vbus_mv > OPLUS_PD9V_VBUS_MAX_MV) {
+		qcom_battmgr_oplus_abort(battmgr, "VBUS above 10 V");
+		return;
+	}
+
+	if (s->ibus_ma > battmgr->oplus_pd_icl_ma + battmgr->oplus_pd_icl_ma / 10 + 100) {
+		if (++battmgr->oplus_pd_over_ibus >= 2) {
+			qcom_battmgr_oplus_abort(battmgr, "input current above the ICL");
+			return;
+		}
+	} else {
+		battmgr->oplus_pd_over_ibus = 0;
+	}
+
+	if (s->vbus_mv < OPLUS_PD9V_VBUS_COLLAPSE_MV) {
+		if (++battmgr->oplus_pd_low_vbus >= 2) {
+			qcom_battmgr_oplus_pd_exit(battmgr, "VBUS dropped");
+			battmgr->oplus_pd9v_unsupported = true;
+			return;
+		}
+	} else {
+		battmgr->oplus_pd_low_vbus = 0;
+	}
+
+	if (!qcom_battmgr_oplus_pd9v_window(s, true)) {
+		qcom_battmgr_oplus_pd_exit(battmgr, "outside the temperature/voltage window");
+		return;
+	}
+
+	fcc = qcom_battmgr_oplus_pd_fcc_ma(battmgr, s);
+	if (fcc != battmgr->oplus_pd_fcc_ma) {
+		if (qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					   BATT_CHG_CTRL_LIM, fcc * 1000)) {
+			qcom_battmgr_oplus_abort(battmgr, "FCC update failed");
+			return;
+		}
+		dev_info(battmgr->dev, "oplus: FCC %u -> %u mA (%d.%d degC)\n",
+			 battmgr->oplus_pd_fcc_ma, fcc, s->tbat_dc / 10, abs(s->tbat_dc % 10));
+		battmgr->oplus_pd_fcc_ma = fcc;
+	}
+}
+
+static void qcom_battmgr_oplus_ctl_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr, oplus_ctl_work);
+	struct qcom_battmgr_oplus_sample s = {};
+	int gen = atomic_read(&oplus_param_gen);
+	bool want_pd;
+	int ret;
+
+	mutex_lock(&battmgr->oplus_ctl_lock);
+
+	if (gen != battmgr->oplus_gen) {
+		battmgr->oplus_gen = gen;
+		if (battmgr->oplus_fault)
+			dev_info(battmgr->dev, "oplus: writes re-armed\n");
+		battmgr->oplus_fault = false;
+		battmgr->oplus_pd9v_unsupported = false;
+	}
+
+	want_pd = READ_ONCE(oplus_pd9v) && !battmgr->oplus_fault;
+
+	if (!battmgr->service_up) {
+		/* The firmware restarted and dropped our requests */
+		battmgr->oplus_pd9v_on = false;
+		battmgr->oplus_saved_valid = false;
+		goto out_resched;
+	}
+
+	if (!want_pd && !battmgr->oplus_pd9v_on && !battmgr->oplus_saved_valid)
+		goto out_unlock;
+
+	ret = qcom_battmgr_oplus_sample(battmgr, &s);
+	if (ret) {
+		dev_warn(battmgr->dev, "oplus: state read failed: %d\n", ret);
+		qcom_battmgr_oplus_abort(battmgr, "state read failed");
+		goto out_unlock;
+	}
+
+	if (!s.online) {
+		if (battmgr->oplus_pd9v_on || battmgr->oplus_saved_valid)
+			qcom_battmgr_oplus_pd_exit(battmgr, "unplugged");
+		battmgr->oplus_pd9v_unsupported = false;
+		goto out_resched;
+	}
+
+	if (battmgr->oplus_pd9v_on) {
+		if (!want_pd)
+			qcom_battmgr_oplus_pd_exit(battmgr, "disabled");
+		else
+			qcom_battmgr_oplus_pd_monitor(battmgr, &s);
+	} else if (want_pd && !battmgr->oplus_pd9v_unsupported &&
+		   (s.adap_type == POWER_SUPPLY_USB_TYPE_PD ||
+		    s.adap_type == POWER_SUPPLY_USB_TYPE_PD_PPS) &&
+		   qcom_battmgr_oplus_pd9v_window(&s, false)) {
+		ret = qcom_battmgr_oplus_pd_enter(battmgr, &s);
+		if (ret) {
+			dev_warn(battmgr->dev, "oplus: 9 V request failed: %d\n", ret);
+			qcom_battmgr_oplus_abort(battmgr, "9 V request failed");
+		}
+	} else if (battmgr->oplus_saved_valid) {
+		qcom_battmgr_oplus_pd_exit(battmgr, "idle");
+	}
+
+out_resched:
+	if ((READ_ONCE(oplus_pd9v) && !battmgr->oplus_fault) || battmgr->oplus_pd9v_on)
+		schedule_delayed_work(&battmgr->oplus_ctl_work, OPLUS_CTL_PERIOD);
+out_unlock:
+	mutex_unlock(&battmgr->oplus_ctl_lock);
+}
+
+static void qcom_battmgr_oplus_teardown(void *data)
+{
+	struct qcom_battmgr *battmgr = data;
+
+	mutex_lock(&oplus_global_lock);
+	oplus_global = NULL;
+	mutex_unlock(&oplus_global_lock);
+
+	cancel_delayed_work_sync(&battmgr->oplus_ctl_work);
+
+	mutex_lock(&battmgr->oplus_ctl_lock);
+	if (battmgr->service_up)
+		qcom_battmgr_oplus_pd_exit(battmgr, "driver unbind");
+	mutex_unlock(&battmgr->oplus_ctl_lock);
+}
+
 static void qcom_battmgr_oplus_vooc_worker(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr,
@@ -1498,6 +1987,11 @@ static int qcom_battmgr_oplus_state_show(struct seq_file *s, void *unused)
 	seq_printf(s, "notif_count            %u\n", READ_ONCE(battmgr->oplus_notif_count));
 	seq_printf(s, "vooc_notif_count       %u\n", READ_ONCE(battmgr->oplus_vooc_notif_count));
 	seq_printf(s, "vooc_status_last       %#x\n", READ_ONCE(battmgr->oplus_vooc_status));
+	seq_printf(s, "ctl_fault              %d\n", READ_ONCE(battmgr->oplus_fault));
+	seq_printf(s, "ctl_pd9v_on            %d\n", READ_ONCE(battmgr->oplus_pd9v_on));
+	seq_printf(s, "ctl_pd9v_unsupported   %d\n", READ_ONCE(battmgr->oplus_pd9v_unsupported));
+	seq_printf(s, "ctl_pd_icl_ma          %u\n", READ_ONCE(battmgr->oplus_pd_icl_ma));
+	seq_printf(s, "ctl_pd_fcc_ma          %u\n", READ_ONCE(battmgr->oplus_pd_fcc_ma));
 
 	return 0;
 }
@@ -1516,6 +2010,13 @@ static int qcom_battmgr_oplus_init(struct qcom_battmgr *battmgr)
 
 	ret = devm_work_autocancel(battmgr->dev, &battmgr->oplus_vooc_work,
 				   qcom_battmgr_oplus_vooc_worker);
+	if (ret)
+		return ret;
+
+	mutex_init(&battmgr->oplus_ctl_lock);
+	battmgr->oplus_gen = atomic_read(&oplus_param_gen);
+	ret = devm_delayed_work_autocancel(battmgr->dev, &battmgr->oplus_ctl_work,
+					   qcom_battmgr_oplus_ctl_worker);
 	if (ret)
 		return ret;
 
@@ -1904,6 +2405,14 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 		break;
+	case BATTMGR_BAT_PROPERTY_SET:
+	case BATTMGR_USB_PROPERTY_SET:
+		if (payload_len != sizeof(resp->intval)) {
+			battmgr->error = -ENODATA;
+			break;
+		}
+		battmgr->error = le32_to_cpu(resp->intval.result);
+		break;
 	case BATTMGR_REQUEST_NOTIFICATION:
 	case BATTMGR_CHG_CTRL_LIMIT_EN:
 		battmgr->error = 0;
@@ -1956,6 +2465,8 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 	if (state == SERVREG_SERVICE_STATE_UP) {
 		battmgr->service_up = true;
 		schedule_work(&battmgr->enable_work);
+		if (battmgr->oplus)
+			mod_delayed_work(system_wq, &battmgr->oplus_ctl_work, 10 * HZ);
 	} else {
 		battmgr->service_up = false;
 	}
@@ -2086,6 +2597,17 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 						       battmgr);
 	if (IS_ERR(battmgr->client))
 		return PTR_ERR(battmgr->client);
+
+	if (battmgr->oplus) {
+		/* Runs before the client is released, so the undo can still be sent */
+		ret = devm_add_action_or_reset(dev, qcom_battmgr_oplus_teardown, battmgr);
+		if (ret)
+			return ret;
+
+		mutex_lock(&oplus_global_lock);
+		oplus_global = battmgr;
+		mutex_unlock(&oplus_global_lock);
+	}
 
 	pmic_glink_client_register(battmgr->client);
 
