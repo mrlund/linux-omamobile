@@ -126,6 +126,10 @@ enum qcom_battmgr_variant {
 #define OPLUS_OEM_BUF_WORDS		128
 
 #define OPLUS_BATT_SET_PDO		25
+#define OPLUS_BATT_SET_COOL_DOWN	28
+#define OPLUS_BATT_SET_MATCH_TEMP	29
+#define OPLUS_BATT_UI_SOC		45
+#define OPLUS_BATT_AP_FASTCHG_ALLOW	46
 
 #define OPLUS_USB_TEMP			10
 #define OPLUS_USB_REAL_TYPE		11
@@ -148,6 +152,26 @@ enum qcom_battmgr_variant {
 
 /* BC_NOTIFY_IND payloads used by the Oplus firmware */
 #define OPLUS_NOTIF_VOOC_STATUS		0x48
+#define OPLUS_NOTIF_PD_SVOOC		0x56
+
+/* USB_VOOCPHY_STATUS low byte, oplus_adsp_voocphy.h FASTCHG_STATUS */
+#define OPLUS_VPHY_PRESENT		1
+#define OPLUS_VPHY_ONGOING		2
+#define OPLUS_VPHY_ABSENT		3
+#define OPLUS_VPHY_FULL			4
+#define OPLUS_VPHY_BAD_CONNECTED	5
+#define OPLUS_VPHY_BATT_TEMP_OVER	6
+#define OPLUS_VPHY_BTB_TEMP_OVER	7
+#define OPLUS_VPHY_DUMMY_START		8
+#define OPLUS_VPHY_ADAPTER_COPYCAT	9
+#define OPLUS_VPHY_ERR_COMMU		10
+#define OPLUS_VPHY_SWITCH_TEMP_RANGE	11
+#define OPLUS_VPHY_COMMU_TIME_OUT	12
+#define OPLUS_VPHY_COMMU_CLK_ERR	13
+#define OPLUS_VPHY_COMMU_SEND_ERR	14
+#define OPLUS_VPHY_HW_VBATT_HIGH	15
+#define OPLUS_VPHY_HW_TBATT_HIGH	16
+#define OPLUS_VPHY_CRASH		17
 #define OPLUS_NOTIF_FIRST		0x48
 #define OPLUS_NOTIF_LAST		0x90
 
@@ -435,6 +459,13 @@ struct qcom_battmgr {
 	unsigned int oplus_pd_fcc_ma;
 	unsigned int oplus_pd_low_vbus;
 	unsigned int oplus_pd_over_ibus;
+	bool oplus_pd_svooc;
+	bool oplus_vooc_on;
+	bool oplus_vooc_unsupported;
+	bool oplus_vooc_seen;
+	unsigned long oplus_vooc_since;
+	unsigned int oplus_vooc_cap_ma;
+	unsigned int oplus_vooc_over_ibus;
 };
 
 static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
@@ -1428,6 +1459,37 @@ static const struct kernel_param_ops oplus_param_ops = {
 module_param_cb(oplus_pd9v, &oplus_param_ops, &oplus_pd9v, 0644);
 MODULE_PARM_DESC(oplus_pd9v, "OnePlus 13: request a 9 V fixed PDO from USB PD chargers (default off)");
 
+static bool oplus_svooc;
+module_param_cb(oplus_svooc, &oplus_param_ops, &oplus_svooc, 0644);
+MODULE_PARM_DESC(oplus_svooc, "OnePlus 13: enable the ADSP voocphy for SuperVOOC chargers (default off)");
+
+static unsigned int oplus_vooc_max_ma = 2000;
+module_param(oplus_vooc_max_ma, uint, 0644);
+MODULE_PARM_DESC(oplus_vooc_max_ma, "OnePlus 13: VOOC current cap in mA, 1200..3000 (default 2000)");
+
+/*
+ * SuperVOOC is far more aggressive than PD. Stock keeps the VOOC current
+ * policy (curves, temperature ranges, cool down) on the AP; that policy is
+ * not ported. Instead the current is pinned with BATT_SET_COOL_DOWN to one of
+ * the stock cool_down_vooc_curr_ma tiers (1200..3000 mA), the battery
+ * temperature and SOC are fed to the voocphy like stock does, and the window
+ * is a subset of the stock adsp-voocphy one (vooc_normal_high_temp 44.0
+ * degC, vooc_high_soc 95, the lowest stock normal-high cutoff 4465 mV).
+ */
+static const u16 oplus_vooc_cool_down_ma[] = { 1200, 1500, 2000, 2500, 3000, 3000 };
+#define OPLUS_VOOC_ENTER_TMIN		160
+#define OPLUS_VOOC_ENTER_TMAX		430
+#define OPLUS_VOOC_EXIT_TMIN		120
+#define OPLUS_VOOC_EXIT_TMAX		440
+#define OPLUS_VOOC_ENTER_SOC		90
+#define OPLUS_VOOC_EXIT_SOC		95
+#define OPLUS_VOOC_ENTER_VBAT_MV	4400
+#define OPLUS_VOOC_EXIT_VBAT_MV		4465
+#define OPLUS_VOOC_VBUS_MAX_MV		11000
+#define OPLUS_VOOC_IBAT_MAX_MA		12000
+#define OPLUS_VOOC_HANDSHAKE		(15 * HZ)
+#define OPLUS_VOOC_PERIOD		(2 * HZ)
+
 /* oplus_spec,batt-them-thr, 0.1 degC; regions 0..8 */
 static const int oplus_batt_temp_thr[] = { -100, 0, 50, 120, 160, 350, 450, 530 };
 /* oplus_spec,fccmax-ma-lv / -hv, OPLUS_WIRED_CHG_MODE_PD row */
@@ -1597,10 +1659,13 @@ static void qcom_battmgr_oplus_pd_exit(struct qcom_battmgr *battmgr, const char 
 	battmgr->oplus_pd_over_ibus = 0;
 }
 
+static void qcom_battmgr_oplus_vooc_exit(struct qcom_battmgr *battmgr, const char *reason);
+
 static void qcom_battmgr_oplus_abort(struct qcom_battmgr *battmgr, const char *reason)
 {
 	dev_err(battmgr->dev, "oplus: %s, undoing; writes stay off until a parameter is set again\n",
 		reason);
+	qcom_battmgr_oplus_vooc_exit(battmgr, reason);
 	qcom_battmgr_oplus_pd_exit(battmgr, reason);
 	battmgr->oplus_fault = true;
 }
@@ -1768,13 +1833,182 @@ static void qcom_battmgr_oplus_pd_monitor(struct qcom_battmgr *battmgr,
 	}
 }
 
+static void qcom_battmgr_oplus_vooc_exit(struct qcom_battmgr *battmgr, const char *reason)
+{
+	int ret;
+
+	if (!battmgr->oplus_vooc_on)
+		return;
+
+	ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_USB_PROPERTY_SET,
+				     OPLUS_USB_VOOCPHY_ENABLE, 0);
+	ret |= qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+				      OPLUS_BATT_AP_FASTCHG_ALLOW, 0);
+	if (ret)
+		battmgr->oplus_fault = true;
+
+	battmgr->oplus_vooc_on = false;
+	battmgr->oplus_vooc_over_ibus = 0;
+	dev_info(battmgr->dev, "oplus: voocphy disabled (%s)\n", reason);
+}
+
+static bool qcom_battmgr_oplus_vooc_window(const struct qcom_battmgr_oplus_sample *s,
+					   bool active)
+{
+	if (active)
+		return s->tbat_dc >= OPLUS_VOOC_EXIT_TMIN &&
+		       s->tbat_dc <= OPLUS_VOOC_EXIT_TMAX &&
+		       s->soc < OPLUS_VOOC_EXIT_SOC &&
+		       s->vbat_mv < OPLUS_VOOC_EXIT_VBAT_MV;
+
+	return s->tbat_dc >= OPLUS_VOOC_ENTER_TMIN &&
+	       s->tbat_dc <= OPLUS_VOOC_ENTER_TMAX &&
+	       s->soc < OPLUS_VOOC_ENTER_SOC &&
+	       s->vbat_mv < OPLUS_VOOC_ENTER_VBAT_MV;
+}
+
+/* Feed temperature, SOC and the current cap to the voocphy */
+static int qcom_battmgr_oplus_vooc_feed(struct qcom_battmgr *battmgr,
+					const struct qcom_battmgr_oplus_sample *s)
+{
+	unsigned int level = 0;
+	int i, ret;
+	u32 val;
+
+	for (i = 0; i < ARRAY_SIZE(oplus_vooc_cool_down_ma); i++)
+		if (oplus_vooc_cool_down_ma[i] <= battmgr->oplus_vooc_cap_ma)
+			level = i + 1;
+
+	ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+				     OPLUS_BATT_SET_MATCH_TEMP, s->tbat_dc);
+	if (ret)
+		return ret;
+	ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+				     OPLUS_BATT_UI_SOC, s->soc);
+	if (ret)
+		return ret;
+
+	val = (level & 0xff) | ((battmgr->oplus_vooc_cap_ma & 0xffff) << 16);
+
+	return qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+				      OPLUS_BATT_SET_COOL_DOWN, val);
+}
+
+static int qcom_battmgr_oplus_vooc_enter(struct qcom_battmgr *battmgr,
+					 const struct qcom_battmgr_oplus_sample *s)
+{
+	int ret;
+
+	battmgr->oplus_vooc_cap_ma = clamp(READ_ONCE(oplus_vooc_max_ma), 1200U, 3000U);
+
+	ret = qcom_battmgr_oplus_vooc_feed(battmgr, s);
+	if (ret)
+		return ret;
+
+	dev_info(battmgr->dev, "oplus: enabling voocphy (cap %u mA, %d.%d degC, %d %%, %d mV, %s)\n",
+		 battmgr->oplus_vooc_cap_ma, s->tbat_dc / 10, abs(s->tbat_dc % 10), s->soc,
+		 s->vbat_mv, battmgr->oplus_pd_svooc ? "PD SVOOC" : "DCP");
+
+	battmgr->oplus_vooc_on = true;
+	battmgr->oplus_vooc_seen = false;
+	battmgr->oplus_vooc_since = jiffies;
+	ret = qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+				     OPLUS_BATT_AP_FASTCHG_ALLOW, 1);
+	if (ret)
+		return ret;
+
+	return qcom_battmgr_oplus_set(battmgr, BATTMGR_USB_PROPERTY_SET,
+				      OPLUS_USB_VOOCPHY_ENABLE, 1);
+}
+
+static void qcom_battmgr_oplus_vooc_monitor(struct qcom_battmgr *battmgr,
+					    const struct qcom_battmgr_oplus_sample *s)
+{
+	if (s->vbus_mv > OPLUS_VOOC_VBUS_MAX_MV) {
+		qcom_battmgr_oplus_abort(battmgr, "VBUS above 11 V in VOOC");
+		return;
+	}
+
+	if (abs(s->ibat_ma) > OPLUS_VOOC_IBAT_MAX_MA) {
+		qcom_battmgr_oplus_abort(battmgr, "battery current above 12 A in VOOC");
+		return;
+	}
+
+	if (s->ibus_ma > battmgr->oplus_vooc_cap_ma + 500) {
+		if (++battmgr->oplus_vooc_over_ibus >= 2) {
+			qcom_battmgr_oplus_abort(battmgr, "input current above the VOOC cap");
+			return;
+		}
+	} else {
+		battmgr->oplus_vooc_over_ibus = 0;
+	}
+
+	if (!qcom_battmgr_oplus_vooc_window(s, true)) {
+		qcom_battmgr_oplus_vooc_exit(battmgr, "outside the temperature/SOC/voltage window");
+		return;
+	}
+
+	if (!battmgr->oplus_vooc_seen &&
+	    time_after(jiffies, battmgr->oplus_vooc_since + OPLUS_VOOC_HANDSHAKE)) {
+		qcom_battmgr_oplus_vooc_exit(battmgr, "no VOOC handshake");
+		battmgr->oplus_vooc_unsupported = true;
+		return;
+	}
+
+	if (qcom_battmgr_oplus_vooc_feed(battmgr, s))
+		qcom_battmgr_oplus_abort(battmgr, "voocphy update failed");
+}
+
+static void qcom_battmgr_oplus_vooc_event(struct qcom_battmgr *battmgr, u32 status)
+{
+	mutex_lock(&battmgr->oplus_ctl_lock);
+	if (!battmgr->oplus_vooc_on)
+		goto out_unlock;
+
+	switch (status & 0xff) {
+	case 0:	/* FAST_NOTIFY_UNKNOW */
+		break;
+	case OPLUS_VPHY_PRESENT:
+	case OPLUS_VPHY_ONGOING:
+	case OPLUS_VPHY_DUMMY_START:
+	case OPLUS_VPHY_SWITCH_TEMP_RANGE:
+		battmgr->oplus_vooc_seen = true;
+		break;
+	case OPLUS_VPHY_FULL:
+		qcom_battmgr_oplus_vooc_exit(battmgr, "full");
+		break;
+	case OPLUS_VPHY_ABSENT:
+		qcom_battmgr_oplus_vooc_exit(battmgr, "adapter not VOOC");
+		battmgr->oplus_vooc_unsupported = true;
+		break;
+	case OPLUS_VPHY_BAD_CONNECTED:
+	case OPLUS_VPHY_BATT_TEMP_OVER:
+	case OPLUS_VPHY_BTB_TEMP_OVER:
+	case OPLUS_VPHY_ADAPTER_COPYCAT:
+	case OPLUS_VPHY_ERR_COMMU:
+	case OPLUS_VPHY_COMMU_TIME_OUT:
+	case OPLUS_VPHY_COMMU_CLK_ERR:
+	case OPLUS_VPHY_COMMU_SEND_ERR:
+	case OPLUS_VPHY_HW_VBATT_HIGH:
+	case OPLUS_VPHY_HW_TBATT_HIGH:
+	case OPLUS_VPHY_CRASH:
+	default:
+		dev_err(battmgr->dev, "oplus: voocphy event %u\n", status & 0xff);
+		qcom_battmgr_oplus_abort(battmgr, "voocphy error event");
+		break;
+	}
+
+out_unlock:
+	mutex_unlock(&battmgr->oplus_ctl_lock);
+}
+
 static void qcom_battmgr_oplus_ctl_worker(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
 						    struct qcom_battmgr, oplus_ctl_work);
 	struct qcom_battmgr_oplus_sample s = {};
 	int gen = atomic_read(&oplus_param_gen);
-	bool want_pd;
+	bool want_pd, want_vooc;
 	int ret;
 
 	mutex_lock(&battmgr->oplus_ctl_lock);
@@ -1785,18 +2019,22 @@ static void qcom_battmgr_oplus_ctl_worker(struct work_struct *work)
 			dev_info(battmgr->dev, "oplus: writes re-armed\n");
 		battmgr->oplus_fault = false;
 		battmgr->oplus_pd9v_unsupported = false;
+		battmgr->oplus_vooc_unsupported = false;
 	}
 
 	want_pd = READ_ONCE(oplus_pd9v) && !battmgr->oplus_fault;
+	want_vooc = READ_ONCE(oplus_svooc) && !battmgr->oplus_fault;
 
 	if (!battmgr->service_up) {
 		/* The firmware restarted and dropped our requests */
 		battmgr->oplus_pd9v_on = false;
 		battmgr->oplus_saved_valid = false;
+		battmgr->oplus_vooc_on = false;
 		goto out_resched;
 	}
 
-	if (!want_pd && !battmgr->oplus_pd9v_on && !battmgr->oplus_saved_valid)
+	if (!want_pd && !want_vooc && !battmgr->oplus_pd9v_on &&
+	    !battmgr->oplus_saved_valid && !battmgr->oplus_vooc_on)
 		goto out_unlock;
 
 	ret = qcom_battmgr_oplus_sample(battmgr, &s);
@@ -1807,11 +2045,37 @@ static void qcom_battmgr_oplus_ctl_worker(struct work_struct *work)
 	}
 
 	if (!s.online) {
+		qcom_battmgr_oplus_vooc_exit(battmgr, "unplugged");
 		if (battmgr->oplus_pd9v_on || battmgr->oplus_saved_valid)
 			qcom_battmgr_oplus_pd_exit(battmgr, "unplugged");
 		battmgr->oplus_pd9v_unsupported = false;
+		battmgr->oplus_vooc_unsupported = false;
+		battmgr->oplus_pd_svooc = false;
 		goto out_resched;
 	}
+
+	if (battmgr->oplus_vooc_on) {
+		if (!want_vooc)
+			qcom_battmgr_oplus_vooc_exit(battmgr, "disabled");
+		else
+			qcom_battmgr_oplus_vooc_monitor(battmgr, &s);
+		goto out_resched;
+	}
+
+	if (want_vooc && !battmgr->oplus_pd9v_on && !battmgr->oplus_vooc_unsupported &&
+	    (battmgr->oplus_pd_svooc || s.adap_type == POWER_SUPPLY_USB_TYPE_DCP) &&
+	    qcom_battmgr_oplus_vooc_window(&s, false)) {
+		ret = qcom_battmgr_oplus_vooc_enter(battmgr, &s);
+		if (ret) {
+			dev_warn(battmgr->dev, "oplus: voocphy enable failed: %d\n", ret);
+			qcom_battmgr_oplus_abort(battmgr, "voocphy enable failed");
+		}
+		goto out_resched;
+	}
+
+	/* An Oplus PD-SVOOC adapter is left to VOOC when that is enabled */
+	if (want_vooc && battmgr->oplus_pd_svooc && !battmgr->oplus_vooc_unsupported)
+		want_pd = false;
 
 	if (battmgr->oplus_pd9v_on) {
 		if (!want_pd)
@@ -1832,7 +2096,10 @@ static void qcom_battmgr_oplus_ctl_worker(struct work_struct *work)
 	}
 
 out_resched:
-	if ((READ_ONCE(oplus_pd9v) && !battmgr->oplus_fault) || battmgr->oplus_pd9v_on)
+	if (battmgr->oplus_vooc_on)
+		schedule_delayed_work(&battmgr->oplus_ctl_work, OPLUS_VOOC_PERIOD);
+	else if (((READ_ONCE(oplus_pd9v) || READ_ONCE(oplus_svooc)) && !battmgr->oplus_fault) ||
+		 battmgr->oplus_pd9v_on)
 		schedule_delayed_work(&battmgr->oplus_ctl_work, OPLUS_CTL_PERIOD);
 out_unlock:
 	mutex_unlock(&battmgr->oplus_ctl_lock);
@@ -1849,8 +2116,10 @@ static void qcom_battmgr_oplus_teardown(void *data)
 	cancel_delayed_work_sync(&battmgr->oplus_ctl_work);
 
 	mutex_lock(&battmgr->oplus_ctl_lock);
-	if (battmgr->service_up)
+	if (battmgr->service_up) {
+		qcom_battmgr_oplus_vooc_exit(battmgr, "driver unbind");
 		qcom_battmgr_oplus_pd_exit(battmgr, "driver unbind");
+	}
 	mutex_unlock(&battmgr->oplus_ctl_lock);
 }
 
@@ -1874,6 +2143,8 @@ static void qcom_battmgr_oplus_vooc_worker(struct work_struct *work)
 	WRITE_ONCE(battmgr->oplus_vooc_status, status);
 	dev_info_ratelimited(battmgr->dev, "oplus: voocphy status %#x (event %u, adapter %#x)\n",
 			     status, status & 0xff, (status >> 8) & 0x7f);
+
+	qcom_battmgr_oplus_vooc_event(battmgr, status);
 }
 
 static void qcom_battmgr_oplus_notification(struct qcom_battmgr *battmgr,
@@ -1887,6 +2158,13 @@ static void qcom_battmgr_oplus_notification(struct qcom_battmgr *battmgr,
 	if (notification == OPLUS_NOTIF_VOOC_STATUS) {
 		battmgr->oplus_vooc_notif_count++;
 		schedule_work(&battmgr->oplus_vooc_work);
+	}
+
+	if (notification == OPLUS_NOTIF_PD_SVOOC) {
+		WRITE_ONCE(battmgr->oplus_pd_svooc, true);
+		dev_info(battmgr->dev, "oplus: PD SVOOC adapter\n");
+		if (READ_ONCE(oplus_svooc))
+			mod_delayed_work(system_wq, &battmgr->oplus_ctl_work, 0);
 	}
 
 	power_supply_changed(battmgr->usb_psy);
@@ -1992,6 +2270,11 @@ static int qcom_battmgr_oplus_state_show(struct seq_file *s, void *unused)
 	seq_printf(s, "ctl_pd9v_unsupported   %d\n", READ_ONCE(battmgr->oplus_pd9v_unsupported));
 	seq_printf(s, "ctl_pd_icl_ma          %u\n", READ_ONCE(battmgr->oplus_pd_icl_ma));
 	seq_printf(s, "ctl_pd_fcc_ma          %u\n", READ_ONCE(battmgr->oplus_pd_fcc_ma));
+	seq_printf(s, "ctl_pd_svooc           %d\n", READ_ONCE(battmgr->oplus_pd_svooc));
+	seq_printf(s, "ctl_vooc_on            %d\n", READ_ONCE(battmgr->oplus_vooc_on));
+	seq_printf(s, "ctl_vooc_seen          %d\n", READ_ONCE(battmgr->oplus_vooc_seen));
+	seq_printf(s, "ctl_vooc_unsupported   %d\n", READ_ONCE(battmgr->oplus_vooc_unsupported));
+	seq_printf(s, "ctl_vooc_cap_ma        %u\n", READ_ONCE(battmgr->oplus_vooc_cap_ma));
 
 	return 0;
 }
