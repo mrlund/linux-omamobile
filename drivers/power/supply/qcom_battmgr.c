@@ -147,7 +147,7 @@ enum qcom_battmgr_variant {
 #define OPLUS_OEM_IBAT			1	/* uA, signed */
 #define OPLUS_OEM_VBAT			2	/* uV */
 #define OPLUS_OEM_SOC			3	/* percent * 100 */
-#define OPLUS_OEM_VALID			14	/* 0: gauge data not ready */
+#define OPLUS_OEM_VALID			14	/* stock: gates full-charge only */
 #define OPLUS_OEM_DUMP_WORDS		15
 
 /* BC_NOTIFY_IND payloads used by the Oplus firmware */
@@ -1445,7 +1445,7 @@ static int oplus_param_set(const char *val, const struct kernel_param *kp)
 	atomic_inc(&oplus_param_gen);
 	mutex_lock(&oplus_global_lock);
 	if (oplus_global)
-		mod_delayed_work(system_wq, &oplus_global->oplus_ctl_work, 0);
+		mod_delayed_work(system_dfl_wq, &oplus_global->oplus_ctl_work, 0);
 	mutex_unlock(&oplus_global_lock);
 
 	return 0;
@@ -1570,8 +1570,6 @@ static int qcom_battmgr_oplus_sample(struct qcom_battmgr *battmgr,
 					  buf, ARRAY_SIZE(buf));
 	if (ret)
 		return ret;
-	if (!buf[OPLUS_OEM_VALID])
-		return -ENODATA;
 
 	s->tbat_dc = (s32)buf[OPLUS_OEM_TBAT];
 	s->ibat_ma = (s32)buf[OPLUS_OEM_IBAT] / 1000;
@@ -2097,10 +2095,10 @@ static void qcom_battmgr_oplus_ctl_worker(struct work_struct *work)
 
 out_resched:
 	if (battmgr->oplus_vooc_on)
-		schedule_delayed_work(&battmgr->oplus_ctl_work, OPLUS_VOOC_PERIOD);
+		queue_delayed_work(system_dfl_wq, &battmgr->oplus_ctl_work, OPLUS_VOOC_PERIOD);
 	else if (((READ_ONCE(oplus_pd9v) || READ_ONCE(oplus_svooc)) && !battmgr->oplus_fault) ||
 		 battmgr->oplus_pd9v_on)
-		schedule_delayed_work(&battmgr->oplus_ctl_work, OPLUS_CTL_PERIOD);
+		queue_delayed_work(system_dfl_wq, &battmgr->oplus_ctl_work, OPLUS_CTL_PERIOD);
 out_unlock:
 	mutex_unlock(&battmgr->oplus_ctl_lock);
 }
@@ -2164,7 +2162,7 @@ static void qcom_battmgr_oplus_notification(struct qcom_battmgr *battmgr,
 		WRITE_ONCE(battmgr->oplus_pd_svooc, true);
 		dev_info(battmgr->dev, "oplus: PD SVOOC adapter\n");
 		if (READ_ONCE(oplus_svooc))
-			mod_delayed_work(system_wq, &battmgr->oplus_ctl_work, 0);
+			mod_delayed_work(system_dfl_wq, &battmgr->oplus_ctl_work, 0);
 	}
 
 	power_supply_changed(battmgr->usb_psy);
@@ -2749,7 +2747,7 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 		battmgr->service_up = true;
 		schedule_work(&battmgr->enable_work);
 		if (battmgr->oplus)
-			mod_delayed_work(system_wq, &battmgr->oplus_ctl_work, 10 * HZ);
+			mod_delayed_work(system_dfl_wq, &battmgr->oplus_ctl_work, 10 * HZ);
 	} else {
 		battmgr->service_up = false;
 	}
