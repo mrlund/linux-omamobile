@@ -453,6 +453,7 @@ struct qcom_battmgr {
 	bool oplus_saved_valid;
 	u32 oplus_saved_icl;
 	u32 oplus_saved_fcc;
+	u32 oplus_saved_fcc_max;
 	bool oplus_pd9v_on;
 	bool oplus_pd9v_unsupported;
 	unsigned int oplus_pd_icl_ma;
@@ -1521,14 +1522,24 @@ struct qcom_battmgr_oplus_sample {
 	int soc;
 };
 
-static int qcom_battmgr_oplus_set(struct qcom_battmgr *battmgr, int opcode,
-				  int property, u32 val)
+static int qcom_battmgr_oplus_try_set(struct qcom_battmgr *battmgr, int opcode,
+				      int property, u32 val)
 {
 	int ret;
 
 	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request_property(battmgr, opcode, property, val);
 	mutex_unlock(&battmgr->lock);
+
+	return ret;
+}
+
+static int qcom_battmgr_oplus_set(struct qcom_battmgr *battmgr, int opcode,
+				  int property, u32 val)
+{
+	int ret;
+
+	ret = qcom_battmgr_oplus_try_set(battmgr, opcode, property, val);
 	if (ret)
 		dev_err(battmgr->dev, "oplus: set %#x/%d = %u failed: %d\n",
 			opcode, property, val, ret);
@@ -1632,6 +1643,30 @@ static bool qcom_battmgr_oplus_pd9v_window(const struct qcom_battmgr_oplus_sampl
 	       s->vbat_mv < OPLUS_PD_VBATT_TO_9V_MV;
 }
 
+/*
+ * BATT_CHG_CTRL_LIM reads back a fixed 6.5 A on this firmware (also while our
+ * lower limit is active), so it is not the previous setpoint. Stock restores
+ * "no limit" by writing BATT_CHG_CTRL_LIM_MAX, and the firmware rejects values
+ * above its limit (result 514), so try that first and only then the read-back.
+ */
+static void qcom_battmgr_oplus_restore_fcc(struct qcom_battmgr *battmgr)
+{
+	u32 cand[2] = { battmgr->oplus_saved_fcc_max, battmgr->oplus_saved_fcc };
+	int i, ret = -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(cand); i++) {
+		if (!cand[i] || (i && cand[i] == cand[0]))
+			continue;
+		ret = qcom_battmgr_oplus_try_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
+						 BATT_CHG_CTRL_LIM, cand[i]);
+		if (!ret)
+			return;
+	}
+
+	dev_warn(battmgr->dev, "oplus: could not restore the charge current limit (%d), firmware keeps %u mA\n",
+		 ret, battmgr->oplus_pd_fcc_ma);
+}
+
 static void qcom_battmgr_oplus_pd_exit(struct qcom_battmgr *battmgr, const char *reason)
 {
 	int ret;
@@ -1647,8 +1682,7 @@ static void qcom_battmgr_oplus_pd_exit(struct qcom_battmgr *battmgr, const char 
 	if (battmgr->oplus_saved_valid) {
 		qcom_battmgr_oplus_set(battmgr, BATTMGR_USB_PROPERTY_SET,
 				       USB_INPUT_CURR_LIMIT, battmgr->oplus_saved_icl);
-		qcom_battmgr_oplus_set(battmgr, BATTMGR_BAT_PROPERTY_SET,
-				       BATT_CHG_CTRL_LIM, battmgr->oplus_saved_fcc);
+		qcom_battmgr_oplus_restore_fcc(battmgr);
 	}
 
 	battmgr->oplus_pd9v_on = false;
@@ -1717,6 +1751,10 @@ static int qcom_battmgr_oplus_pd_enter(struct qcom_battmgr *battmgr,
 				     BATT_CHG_CTRL_LIM, &battmgr->oplus_saved_fcc);
 	if (ret)
 		return ret;
+	/* Optional: the "no limit" value stock restores; 0 when not reported */
+	if (qcom_battmgr_oplus_get(battmgr, BATTMGR_BAT_PROPERTY_GET,
+				   BATT_CHG_CTRL_LIM_MAX, &battmgr->oplus_saved_fcc_max))
+		battmgr->oplus_saved_fcc_max = 0;
 	battmgr->oplus_saved_valid = true;
 
 	battmgr->oplus_pd_fcc_ma = qcom_battmgr_oplus_pd_fcc_ma(battmgr, s);
