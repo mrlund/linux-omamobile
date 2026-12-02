@@ -726,6 +726,19 @@ static const struct ipa_mem_data ipa_mem_data_eliza = {
 	.fnr_idx_cnt	= 68,
 };
 
+/* Memory configuration data for the SM8750 SoC: the Eliza layout, with the
+ * IMEM mapping and Q6 SMEM size of the SM8750 downstream device tree
+ * (qcom,additional-mapping and qcom,ipa-q6-smem-size of ipa_smmu_ap)
+ */
+static const struct ipa_mem_data ipa_mem_data_sm8750 = {
+	.local_count	= ARRAY_SIZE(ipa_mem_local_data_eliza),
+	.local		= ipa_mem_local_data_eliza,
+	.imem_addr	= 0x14683000,
+	.imem_size	= 0x00002000,
+	.smem_size	= 0x0000d800,
+	.fnr_idx_cnt	= 68,
+};
+
 /* Memory configuration data for an SoC having IPA v5.5 */
 static const struct ipa_mem_data ipa_mem_data = {
 	.local_count	= ARRAY_SIZE(ipa_mem_local_data),
@@ -781,5 +794,18 @@ const struct ipa_data ipa_data_v5_5_eliza = {
 	.endpoint_data		= ipa_gsi_endpoint_data_eliza,
 	.resource_data		= &ipa_resource_data,
 	.mem_data		= &ipa_mem_data_eliza,
+	.power_data		= &ipa_power_data,
+};
+
+/* Configuration data for the SM8750 SoC. */
+const struct ipa_data ipa_data_v5_5_sm8750 = {
+	.version		= IPA_VERSION_5_5,
+	.qsb_count		= ARRAY_SIZE(ipa_qsb_data_eliza),
+	.qsb_data		= ipa_qsb_data_eliza,
+	.modem_route_count	= 11,
+	.endpoint_count		= ARRAY_SIZE(ipa_gsi_endpoint_data_eliza),
+	.endpoint_data		= ipa_gsi_endpoint_data_eliza,
+	.resource_data		= &ipa_resource_data,
+	.mem_data		= &ipa_mem_data_sm8750,
 	.power_data		= &ipa_power_data,
 };
